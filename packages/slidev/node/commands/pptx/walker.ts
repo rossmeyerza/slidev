@@ -13,6 +13,7 @@ import type { RawNode, RawSlide, RawSnapshot, RawStyle, RawSvgShape } from './ir
 export function collectSnapshot(options: {
   containerSelector: string
   idAttribute: string
+  allowRasterSelectors?: string[]
 }): RawSnapshot {
   const STYLE_KEYS = [
     'display',
@@ -239,6 +240,16 @@ export function collectSnapshot(options: {
   }
 
   const containers = Array.from(document.querySelectorAll(options.containerSelector))
+  const allowedRaster = new Set<Element>()
+  for (const selector of options.allowRasterSelectors ?? []) {
+    try {
+      for (const match of document.querySelectorAll(selector))
+        allowedRaster.add(match)
+    }
+    catch {
+      throw new Error(`Invalid PPTX raster selector: ${selector}`)
+    }
+  }
   const slides: RawSlide[] = []
   let nextId = 0
 
@@ -265,6 +276,161 @@ export function collectSnapshot(options: {
         y: rect.top - containerRect.top,
         w: rect.width,
         h: rect.height,
+      }
+    }
+
+    function setSvgColors(element: SVGElement): void {
+      const style = element.style
+      for (const [property, opacity] of [
+        ['fill', 'fill-opacity'],
+        ['stroke', 'stroke-opacity'],
+        ['stop-color', 'stop-opacity'],
+        ['flood-color', 'flood-opacity'],
+      ]) {
+        const color = style.getPropertyValue(property)
+        if (!/^(?:color|oklch|oklab|lab|lch|rgba)\(/i.test(color) || !CSS.supports('color', color))
+          continue
+        probeContext.clearRect(0, 0, 1, 1)
+        probeContext.fillStyle = color
+        probeContext.fillRect(0, 0, 1, 1)
+        const [r, g, b, a] = probeContext.getImageData(0, 0, 1, 1).data
+        element.removeAttribute(property)
+        style.setProperty(property, `rgb(${r}, ${g}, ${b})`)
+        style.setProperty(opacity, String(Number(style.getPropertyValue(opacity) || 1) * a / 255))
+      }
+    }
+
+    function svgMarkup(el: Element, width: number, height: number): string | undefined {
+      if (el.querySelector('foreignObject, script, style, animate, animateTransform, animateMotion, set') || !width || !height)
+        return undefined
+      const clone = el.cloneNode(true) as SVGSVGElement
+      const originals = [
+        el,
+        ...el.querySelectorAll('*'),
+      ]
+      const copies = [
+        clone,
+        ...clone.querySelectorAll('*'),
+      ] as SVGElement[]
+      const properties = 'color fill fill-opacity fill-rule clip-rule stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin stroke-miterlimit stroke-dasharray stroke-dashoffset opacity visibility display font-family font-size font-style font-weight text-anchor dominant-baseline paint-order mask mask-image mask-type clip-path filter marker-start marker-mid marker-end stop-color stop-opacity flood-color flood-opacity vector-effect transform transform-origin transform-box'.split(' ')
+      for (const [index, original] of originals.entries()) {
+        const copy = copies[index]
+        const computed = getComputedStyle(original)
+        copy.removeAttribute('style')
+        for (const attr of [...copy.attributes]) {
+          if (attr.name.startsWith('on'))
+            copy.removeAttribute(attr.name)
+          if (attr.localName === 'href' && !/^(?:#|data:image\/)/i.test(attr.value))
+            return undefined
+        }
+        for (const property of properties) {
+          if (index === 0 && property.startsWith('transform'))
+            continue
+          const value = computed.getPropertyValue(property)
+          if (!value)
+            continue
+          const portable = value.replace(/url\(["']?([^"')]+)["']?\)/g, (match, url: string) =>
+            url.startsWith(`${document.URL}#`)
+              ? `url(#${url.split('#').at(-1)})`
+              : match)
+          if (/url\(["']?(?![#"']|data:image\/)/i.test(portable))
+            return undefined
+          copy.style.setProperty(property, portable)
+        }
+        setSvgColors(copy)
+      }
+      clone.setAttribute('width', String(width))
+      clone.setAttribute('height', String(height))
+      return new XMLSerializer().serializeToString(clone)
+    }
+
+    function rotatedBox(el: Element, css: CSSStyleDeclaration): RawNode['rotatedBox'] {
+      if (!css.transform?.startsWith('matrix(') || el.childNodes.length || !(el instanceof HTMLElement)
+        || el instanceof HTMLImageElement || css.boxShadow !== 'none' || css.backgroundImage !== 'none'
+        || css.rotate !== 'none' || css.scale !== 'none') {
+        return undefined
+      }
+      const [a, b, c, d] = css.transform.slice(7, -1).split(',').map(Number)
+      if (!b || Math.abs(a - d) > 0.00001 || Math.abs(b + c) > 0.00001 || Math.abs(Math.hypot(a, b) - 1) > 0.00001)
+        return undefined
+      const borderWidths = [
+        css.borderTopWidth,
+        css.borderRightWidth,
+        css.borderBottomWidth,
+        css.borderLeftWidth,
+      ]
+      if (!borderWidths.every(width => width === borderWidths[0])
+        || new Set([
+          css.borderTopColor,
+          css.borderRightColor,
+          css.borderBottomColor,
+          css.borderLeftColor,
+        ]).size > 1
+        || new Set([
+          css.borderTopStyle,
+          css.borderRightStyle,
+          css.borderBottomStyle,
+          css.borderLeftStyle,
+        ]).size > 1) {
+        return undefined
+      }
+      return { width: el.offsetWidth, height: el.offsetHeight, degrees: (Math.atan2(b, a) * 180 / Math.PI + 360) % 360 }
+    }
+
+    function measurePseudo(el: Element, id: number, which: '::before' | '::after', opacity: number): RawNode | undefined {
+      const pseudo = getComputedStyle(el, which)
+      if (!pseudo.content || ['none', 'normal'].includes(pseudo.content) || pseudo.display === 'none'
+        || pseudo.visibility === 'hidden' || Number(pseudo.opacity) === 0) {
+        return undefined
+      }
+      const fail = () => {
+        unplaceablePseudos.push(`slide ${no}, element ${id} (${el.tagName.toLowerCase()}${which})`)
+        return undefined
+      }
+      if (!(el instanceof HTMLElement) || !/^"[^"]*"$/.test(pseudo.content))
+        return fail()
+      const text = pseudo.content.slice(1, -1)
+      const probe = document.createElement('span')
+      for (const key of Array.from(pseudo))
+        probe.style.setProperty(key, pseudo.getPropertyValue(key))
+      probe.style.setProperty('content', 'normal')
+      probe.textContent = text
+      const sheet = document.createElement('style')
+      sheet.textContent = `[${options.idAttribute}="${id}"]${which}{content:none!important}`
+      const root = el.getRootNode()
+      const attach = root instanceof ShadowRoot
+        ? root
+        : document.head
+      try {
+        attach.append(sheet)
+        if (which === '::before')
+          el.prepend(probe)
+        else
+          el.append(probe)
+        const style = intern(getComputedStyle(probe))
+        const box = probe.getBoundingClientRect()
+        if (!box.width || !box.height)
+          return fail()
+        return {
+          id: nextId++,
+          parent: id,
+          tag: which.toUpperCase(),
+          style,
+          rect: relative(box),
+          pageRect: {
+            x: box.left + window.scrollX,
+            y: box.top + window.scrollY,
+            w: box.width,
+            h: box.height,
+          },
+          text,
+          opacity: opacity * Number(probe.style.opacity || 1),
+          measuredPseudo: true,
+        }
+      }
+      finally {
+        probe.remove()
+        sheet.remove()
       }
     }
 
@@ -331,7 +497,7 @@ export function collectSnapshot(options: {
 
       // `visibility: hidden` and `opacity: 0` still have boxes: a not-yet-revealed
       // v-click element sits at opacity 0 and would export onto every click step.
-      if (computed.display === 'none' || computed.visibility === 'hidden')
+      if (computed.display === 'none' || computed.visibility === 'hidden' || computed.clipPath === 'inset(50%)')
         return
       const own = Number(computed.opacity)
       // CSS `opacity` does not inherit, and DrawingML has no group opacity to stand
@@ -363,7 +529,12 @@ export function collectSnapshot(options: {
       }
       if (effectiveOpacity < 1)
         record.opacity = effectiveOpacity
+      if (el.getAttribute('data-slidev-pptx-raster') !== null || allowedRaster.has(el))
+        record.allowRaster = true
+      record.rotatedBox = rotatedBox(el, computed)
       if (record.tag === 'SVG') {
+        if (!computed.transform || computed.transform === 'none' || /^matrix\([\d.]+, 0, 0, [\d.]+, /.test(computed.transform))
+          record.svgMarkup = svgMarkup(el, box.width, box.height)
         const shapes: RawSvgShape[] = []
         let supported = true
         const measureSvg = (element: Element, opacity: number): void => {
@@ -408,7 +579,15 @@ export function collectSnapshot(options: {
               measureSvg(child, alpha)
             return
           }
-          if (!['PATH', 'RECT', 'CIRCLE', 'ELLIPSE', 'LINE', 'POLYLINE', 'POLYGON'].includes(tag)) {
+          if (![
+            'PATH',
+            'RECT',
+            'CIRCLE',
+            'ELLIPSE',
+            'LINE',
+            'POLYLINE',
+            'POLYGON',
+          ].includes(tag)) {
             supported = false
             return
           }
@@ -432,7 +611,21 @@ export function collectSnapshot(options: {
           for (const attr of Array.from(element.attributes))
             attributes[attr.name] = attr.value
           // Resolve CSS geometry and SVG units in the browser, not with parseFloat.
-          for (const key of ['x', 'y', 'width', 'height', 'rx', 'ry', 'cx', 'cy', 'r', 'x1', 'x2', 'y1', 'y2']) {
+          for (const key of [
+            'x',
+            'y',
+            'width',
+            'height',
+            'rx',
+            'ry',
+            'cx',
+            'cy',
+            'r',
+            'x1',
+            'x2',
+            'y1',
+            'y2',
+          ]) {
             const length = (element as any)[key]?.baseVal
             if (length && typeof length.value === 'number')
               attributes[key] = String(length.value)
@@ -440,7 +633,14 @@ export function collectSnapshot(options: {
           shapes.push({
             tag,
             attributes,
-            matrix: [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e - containerRect.left, matrix.f - containerRect.top],
+            matrix: [
+              matrix.a,
+              matrix.b,
+              matrix.c,
+              matrix.d,
+              matrix.e - containerRect.left,
+              matrix.f - containerRect.top,
+            ],
             fill: css.fill,
             stroke: css.stroke,
             strokeWidth: Number.parseFloat(css.strokeWidth),
@@ -466,15 +666,26 @@ export function collectSnapshot(options: {
       if (el.classList.contains('katex'))
         record.isMath = true
       if (el.tagName.toUpperCase() === 'IMG') {
-        record.src = (el as HTMLImageElement).currentSrc || (el as HTMLImageElement).src
-        const alt = (el as HTMLImageElement).alt
+        const image = el as HTMLImageElement
+        record.src = image.currentSrc || image.src
+        record.objectFit = {
+          fit: computed.objectFit,
+          position: computed.objectPosition,
+          width: image.naturalWidth,
+          height: image.naturalHeight,
+        }
+        const alt = image.alt
         if (alt)
           record.alt = alt
       }
       if (el.tagName.toUpperCase() === 'A') {
         const href = (el as HTMLAnchorElement).href
-        if (href)
-          record.href = href
+        if (href) {
+          const url = new URL(href)
+          record.href = url.origin === location.origin
+            ? `${url.pathname.slice(1)}${url.search}${url.hash}`
+            : href
+        }
       }
       if (el.tagName.toUpperCase() === 'SVG' && el.querySelector('foreignObject'))
         // Mermaid puts its labels in <foreignObject> HTML with no <text>
@@ -499,72 +710,11 @@ export function collectSnapshot(options: {
 
       nodes.push(record)
 
-      // `::before` and `::after` have no DOM node, so a tree walk cannot see
-      // them, and themes use them for decorative marks. Only absolutely
-      // positioned pseudos are placeable: anything in flow has geometry not
-      // recoverable from computed style alone, and is reported instead.
-      for (const which of ['::before', '::after']) {
-        const pseudo = getComputedStyle(el, which)
-        if (!pseudo || !pseudo.content || pseudo.content === 'none')
-          continue
-        const paints = pseudo.content !== 'normal'
-          || (pseudo.backgroundImage && pseudo.backgroundImage !== 'none')
-        if (!paints)
-          continue
-        if (pseudo.position !== 'absolute' || computed.position === 'static') {
-          unplaceablePseudos.push(`${el.tagName.toLowerCase()}${which}`)
-          continue
-        }
-
-        const own = el.getBoundingClientRect()
-        const width = Number.parseFloat(pseudo.width) || 0
-        const height = Number.parseFloat(pseudo.height) || 0
-        if (width <= 0 || height <= 0) {
-          unplaceablePseudos.push(`${el.tagName.toLowerCase()}${which}`)
-          continue
-        }
-        // `auto` parses to NaN, which spreads through the whole `pageRect` and
-        // loses the decoration to a failed clip. Zero is what `auto` resolves
-        // to for an absolutely positioned box with no other constraint.
-        const px = (value: string): number => Number.parseFloat(value) || 0
-        const left = pseudo.left === 'auto'
-          ? own.width - px(pseudo.right) - width
-          : px(pseudo.left)
-        const top = pseudo.top === 'auto'
-          ? own.height - px(pseudo.bottom) - height
-          : px(pseudo.top)
-
-        const box = {
-          left: own.left + left,
-          top: own.top + top,
-          width,
-          height,
-        }
-        // Document coordinates, not viewport ones: the clip screenshot is taken
-        // after other captures have scrolled the page, so viewport coordinates
-        // read at measurement time are stale by then.
-        const pageRect = {
-          x: box.left + window.scrollX,
-          y: box.top + window.scrollY,
-          w: width,
-          h: height,
-        }
-        const text = pseudo.content.replace(RE_QUOTES, '')
-        nodes.push({
-          id: nextId++,
-          parent: id,
-          tag: which === '::before'
-            ? '::BEFORE'
-            : '::AFTER',
-          style: intern(pseudo),
-          rect: relative(box),
-          // A pseudo has no element to screenshot, so it is captured by clipping the page.
-          pageRect,
-          ...(text && pseudo.content !== 'normal'
-            ? { text }
-            : {}),
-        })
-      }
+      // Replace each generated decoration with a temporary element to measure its
+      // real box, including inline or flex layout. Restore it before the walk.
+      const before = measurePseudo(el, id, '::before', effectiveOpacity)
+      if (before)
+        nodes.push(before)
 
       // Descend into the shadow root as well; Mermaid renders into one.
       const shadow = (el as any).shadowRoot
@@ -577,6 +727,9 @@ export function collectSnapshot(options: {
       // slide commonly hangs its title off a wrapper that measures 0 high.
       for (const child of Array.from(el.childNodes) as Node[])
         walk(child, id, fromShadowRoot, effectiveOpacity)
+      const after = measurePseudo(el, id, '::after', effectiveOpacity)
+      if (after)
+        nodes.push(after)
     }
 
     for (const child of Array.from(container.childNodes) as Node[])

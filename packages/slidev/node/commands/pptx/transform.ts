@@ -6,13 +6,18 @@ export function nativeScale(style: RawStyle): number | undefined {
   if (style.rotate && !['none', '0deg', '0rad', '0turn'].includes(style.rotate))
     return undefined
   if (style.scale && style.scale !== 'none') {
-    const values = style.scale.split(/\s+/).map(value => Number.parseFloat(value) / (value.endsWith('%') ? 100 : 1))
+    const values = style.scale.split(/\s+/).map(value => Number.parseFloat(value) / (value.endsWith('%')
+      ? 100
+      : 1))
     if (values.length > 2 || (values.length === 2 && values[0] !== values[1]))
       return undefined
     scale *= values[0]
   }
-  if (style.zoom && style.zoom !== 'normal')
-    scale *= Number.parseFloat(style.zoom) / (style.zoom.endsWith('%') ? 100 : 1)
+  if (style.zoom && style.zoom !== 'normal') {
+    scale *= Number.parseFloat(style.zoom) / (style.zoom.endsWith('%')
+      ? 100
+      : 1)
+  }
   if (style.transform && style.transform !== 'none') {
     const match = /^matrix\(([^)]+)\)$/.exec(style.transform)
     if (!match)
@@ -25,7 +30,9 @@ export function nativeScale(style: RawStyle): number | undefined {
       return undefined
     scale *= a
   }
-  return Number.isFinite(scale) && scale > 0 ? scale : undefined
+  return Number.isFinite(scale) && scale > 0
+    ? scale
+    : undefined
 }
 
 /** Geometry is already measured in screen pixels. Scale style lengths once, not the rectangles. */
@@ -38,7 +45,9 @@ export function scaleSnapshot(snapshot: RawSnapshot): RawSnapshot {
     const nodes = slide.nodes.map((node) => {
       const parentScale = scales.get(node.parent) ?? 1
       const original = snapshot.styles[node.style]
-      const scale = parentScale * (original ? nativeScale(original) ?? 1 : 1)
+      const scale = parentScale * (original
+        ? nativeScale(original) ?? 1
+        : 1)
       scales.set(node.id, scale)
       if (!original || scale === 1)
         return node
@@ -69,12 +78,18 @@ export function scaleSnapshot(snapshot: RawSnapshot): RawSnapshot {
         cache.set(key, index)
       }
       const copy = { ...node, style: index }
-      if (node.tag === '::BEFORE' || node.tag === '::AFTER') {
+      if (node.rotatedBox)
+        copy.rotatedBox = { ...node.rotatedBox, width: node.rotatedBox.width * scale, height: node.rotatedBox.height * scale }
+      if (!node.measuredPseudo && (node.tag === '::BEFORE' || node.tag === '::AFTER')) {
         const parent = byId.get(node.parent)!
         const px = (value: string) => (Number.parseFloat(value) || 0) * scale
         copy.rect = {
-          x: parent.rect.x + (original.left === 'auto' ? parent.rect.w - px(original.right) - node.rect.w * scale : px(original.left)),
-          y: parent.rect.y + (original.top === 'auto' ? parent.rect.h - px(original.bottom) - node.rect.h * scale : px(original.top)),
+          x: parent.rect.x + (original.left === 'auto'
+            ? parent.rect.w - px(original.right) - node.rect.w * scale
+            : px(original.left)),
+          y: parent.rect.y + (original.top === 'auto'
+            ? parent.rect.h - px(original.bottom) - node.rect.h * scale
+            : px(original.top)),
           w: node.rect.w * scale,
           h: node.rect.h * scale,
         }

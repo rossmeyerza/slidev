@@ -1,6 +1,6 @@
 import type { SlideIr } from './ir'
 
-/** Check before capture. Original bitmap assets are allowed; screenshots are not. */
+/** Check before capture. Only explicit element opt-outs permit screenshots. */
 export function assertNativeExport(slides: SlideIr[], unparsedColors: string[] = [], unplaceablePseudos: string[] = []): void {
   const issues: string[] = []
   for (const slide of slides) {
@@ -8,7 +8,7 @@ export function assertNativeExport(slides: SlideIr[], unparsedColors: string[] =
     if (slide.fallbackReason)
       issues.push(`${location}: ${slide.fallbackReason}`)
     for (const node of slide.nodes) {
-      if (node.kind === 'raster')
+      if (node.kind === 'raster' && !node.allowRaster)
         issues.push(`${location}, element ${node.sourceId}: ${node.reason}`)
     }
   }
@@ -17,5 +17,5 @@ export function assertNativeExport(slides: SlideIr[], unparsedColors: string[] =
   for (const pseudo of unplaceablePseudos)
     issues.push(`unplaced CSS decoration: ${pseudo}`)
   if (issues.length)
-    throw new Error(`[slidev] Strict PPTX export stopped. No file was written.\n${issues.join('\n')}`)
+    throw new Error(`[slidev] Strict PPTX export stopped. No file was written.\n${issues.join('\n')}\nUse --pptx-allow-raster '<selector>' or data-slidev-pptx-raster for elements that may use a screenshot.`)
 }

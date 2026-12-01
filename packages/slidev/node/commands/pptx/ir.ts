@@ -93,6 +93,12 @@ export interface RawStyle {
 
 export interface RawNode {
   svg?: RawSvgShape[]
+  svgMarkup?: string
+  /** Original image display area, before object-fit crops it. */
+  objectFit?: { fit: string, position: string, width: number, height: number }
+  rotatedBox?: { width: number, height: number, degrees: number }
+  measuredPseudo?: boolean
+  allowRaster?: boolean
   /** Index into `RawSnapshot.nodes`, and the value of `data-slidev-export-id`. */
   id: number
   /** Parent's `id`, or -1 for the slide container itself. */
@@ -212,6 +218,7 @@ export interface IrBox extends IrBase {
   borders?: [Border?, Border?, Border?, Border?]
   /** Pixels. The builder converts; `rectRadius` is in inches despite its docs. */
   radius?: number
+  rotate?: number
   shadow?: { blur: number, offset: number, angle: number, color: Rgba }
 }
 
@@ -257,8 +264,11 @@ export interface IrText extends IrBase {
 
 export interface IrImage extends IrBase {
   kind: 'image'
-  /** A `data:` URI. Always raster; SVG is routed to `IrRaster` instead. */
+  /** The source URL or a `data:` URI. Capture also prepares an SVG preview. */
   data: string
+  preview?: string
+  filter?: string
+  opacity?: number
   alt?: string
   link?: string
   /**
@@ -293,6 +303,7 @@ export interface IrRaster extends IrBase {
   /** A PNG `data:` URI, filled in by the capture phase. */
   data: string
   reason: RasterReason
+  allowRaster?: boolean
   /** Capture with everything else on the page hidden. `locator.screenshot()` clips the page to the element's box rather than isolating the element, so overlapping content would land in the picture and be drawn twice. */
   isolate: boolean
   /** Also hide the element's own children while capturing. Correct only when they are walked and redrawn as shapes; hiding a leaf's children (e.g. an `<svg>`) removes its artwork from the picture. */

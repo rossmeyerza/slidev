@@ -233,6 +233,7 @@ function addBox(slide: PptxGenJS.Slide, shapeType: typeof PptxGenJS.ShapeType, n
     y: inch(node.rect.y),
     w: inch(node.rect.w),
     h: inch(node.rect.h),
+    rotate: node.rotate,
   }
 
   // `fill` and `line` are omitted rather than set to `{ type: 'none' }`.
@@ -292,8 +293,9 @@ function addBox(slide: PptxGenJS.Slide, shapeType: typeof PptxGenJS.ShapeType, n
   }
 }
 
-function addPicture(slide: PptxGenJS.Slide, node: IrImage | IrRaster): void {
+function addPicture(slide: PptxGenJS.Slide, node: IrImage | IrRaster, objectName: string): void {
   const options: Record<string, unknown> = {
+    objectName,
     data: node.data,
     x: inch(node.rect.x),
     y: inch(node.rect.y),
@@ -301,6 +303,8 @@ function addPicture(slide: PptxGenJS.Slide, node: IrImage | IrRaster): void {
     h: inch(node.rect.h),
   }
   if (node.kind === 'image') {
+    if (node.opacity !== undefined)
+      options.transparency = 100 * (1 - node.opacity)
     if (node.alt)
       options.altText = node.alt
     if (node.link)
@@ -325,6 +329,29 @@ function addPicture(slide: PptxGenJS.Slide, node: IrImage | IrRaster): void {
     options.altText = `Rendered as an image because of CSS ${node.reason}`
   }
   slide.addImage(options)
+}
+
+async function writeSvgPreviews(zip: JSZip, index: number, previews: Map<string, string>): Promise<void> {
+  const path = `ppt/slides/slide${index}.xml`
+  const xml = await zip.file(path)!.async('string')
+  const rels = await zip.file(`ppt/slides/_rels/slide${index}.xml.rels`)!.async('string')
+  const pngPaths = new Map([
+    ...rels.matchAll(/<Relationship Id="(rId\d+)"[^>]* Target="\.\.\/(media\/[^"/]+\.png)"/g),
+  ].map(match => [match[1], match[2]]))
+  for (const [picture] of xml.matchAll(/<p:pic>[\s\S]*?<\/p:pic>/g)) {
+    const name = /<p:cNvPr\s[^>]*\bname="([^"]*)"/.exec(picture)?.[1]
+    const preview = name && previews.get(name)
+    if (!name || !preview)
+      continue
+    const id = /<a:blip r:embed="(rId\d+)"/.exec(picture)?.[1]
+    const media = id && pngPaths.get(id)
+    if (!media)
+      throw new Error(`Missing SVG preview relationship on slide ${index}: ${name}`)
+    zip.file(`ppt/${media}`, preview.split(',')[1], { base64: true })
+    previews.delete(name)
+  }
+  if (previews.size)
+    throw new Error(`Missing SVG pictures on slide ${index}`)
 }
 
 export interface BuildOptions {
@@ -367,8 +394,10 @@ export async function buildPptx(
     pptx.subject = options.subject
 
   const gradients = new Map<number, Map<string, IrBox>>()
+  const previews = new Map<number, Map<string, string>>()
 
-  for (const ir of slides) {
+  for (const [slideIndex, ir] of slides.entries()) {
+    const index = slideIndex + 1
     const slide = pptx.addSlide()
 
     if (ir.fallbackPng) {
@@ -383,13 +412,12 @@ export async function buildPptx(
           transparency: transparency(ir.background),
         }
       }
-      for (const node of ir.nodes) {
+      for (const [nodeIndex, node] of ir.nodes.entries()) {
+        const name = `slidev-native-${nodeIndex}`
         switch (node.kind) {
           case 'box': {
-            const name = `slidev-native-${ir.nodes.indexOf(node)}`
             addBox(slide, pptx.ShapeType, node, name)
             if (node.gradient) {
-              const index = slides.indexOf(ir) + 1
               const patches = gradients.get(index) ?? new Map()
               patches.set(name, node)
               gradients.set(index, patches)
@@ -400,9 +428,15 @@ export async function buildPptx(
             addText(slide, node)
             break
           case 'image':
-          case 'raster':
-            addPicture(slide, node)
+          case 'raster': {
+            addPicture(slide, node, name)
+            if (node.kind === 'image' && node.preview) {
+              const patches = previews.get(index) ?? new Map()
+              patches.set(name, node.preview)
+              previews.set(index, patches)
+            }
             break
+          }
           case 'path':
             // The runtime exposes custGeom; PptxGenJS omits it from its ShapeType declaration.
             slide.addShape('custGeom' as PptxGenJS.ShapeType, {
@@ -410,16 +444,48 @@ export async function buildPptx(
               y: inch(node.rect.y),
               w: inch(node.rect.w),
               h: inch(node.rect.h),
-              fill: node.fill ? { color: hex(node.fill), transparency: transparency(node.fill) } : undefined,
-              line: node.stroke ? { color: hex(node.stroke.color), transparency: transparency(node.stroke.color), width: pt(node.stroke.width) } : undefined,
+              fill: node.fill
+                ? {
+                    color: hex(node.fill),
+                    transparency: transparency(node.fill),
+                  }
+                : undefined,
+              line: node.stroke
+                ? {
+                    color: hex(node.stroke.color),
+                    transparency: transparency(node.stroke.color),
+                    width: pt(node.stroke.width),
+                  }
+                : undefined,
               points: node.commands.map((command) => {
                 if (command.op === 'Z')
                   return { close: true as const }
-                const point = { x: inch(command.x), y: inch(command.y) }
-                if (command.op === 'C')
-                  return { ...point, curve: { type: 'cubic' as const, x1: inch(command.x1), y1: inch(command.y1), x2: inch(command.x2), y2: inch(command.y2) } }
-                if (command.op === 'Q')
-                  return { ...point, curve: { type: 'quadratic' as const, x1: inch(command.x1), y1: inch(command.y1) } }
+                const point = {
+                  x: inch(command.x),
+                  y: inch(command.y),
+                }
+                if (command.op === 'C') {
+                  return {
+                    ...point,
+                    curve: {
+                      type: 'cubic' as const,
+                      x1: inch(command.x1),
+                      y1: inch(command.y1),
+                      x2: inch(command.x2),
+                      y2: inch(command.y2),
+                    },
+                  }
+                }
+                if (command.op === 'Q') {
+                  return {
+                    ...point,
+                    curve: {
+                      type: 'quadratic' as const,
+                      x1: inch(command.x1),
+                      y1: inch(command.y1),
+                    },
+                  }
+                }
                 return { ...point, moveTo: command.op === 'M' }
               }),
             })
@@ -433,17 +499,21 @@ export async function buildPptx(
   }
 
   const buffer = await pptx.write({ outputType: 'nodebuffer' }) as Buffer
-  if (!gradients.size)
+  if (!gradients.size && !previews.size)
     return buffer
+  const zip = await JSZip.loadAsync(buffer)
+  for (const [index, patches] of previews)
+    await writeSvgPreviews(zip, index, patches)
   // PptxGenJS has no gradient API. Replace only the named shape's fill;
   // retain geometry, outlines, shadows, text, and relationships unchanged.
-  const zip = await JSZip.loadAsync(buffer)
   for (const [index, patches] of gradients) {
     const path = `ppt/slides/slide${index}.xml`
     const xml = await zip.file(path)!.async('string')
     const updated = xml.replace(/<p:sp\b[^>]*>[\s\S]*?<\/p:sp>/g, (shape) => {
       const name = /<p:cNvPr\s[^>]*\bname="([^"]*)"/.exec(shape)?.[1]
-      const node = name ? patches.get(name) : undefined
+      const node = name
+        ? patches.get(name)
+        : undefined
       if (!name || !node?.gradient)
         return shape
       const gradient = node.gradient
@@ -460,7 +530,9 @@ export async function buildPptx(
           throw new Error(`Missing gradient placeholder: ${name}`)
         return `<p:spPr>${replaced}</p:spPr>`
       })
-      return gradient.radial ? wrapRadial(patched, node, 1000000 + Number(name.split('-').at(-1))) : patched
+      return gradient.radial
+        ? wrapRadial(patched, node, 1000000 + Number(name.split('-').at(-1)))
+        : patched
     })
     if (patches.size)
       throw new Error(`Missing gradient shapes on slide ${index}`)

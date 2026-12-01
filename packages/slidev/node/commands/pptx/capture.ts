@@ -264,9 +264,7 @@ export async function shootClip(page: Page, clip: Rect): Promise<string | undefi
 }
 
 /**
- * Whether a data URI can be embedded as-is. pptxgenjs needs `image/<type>;base64,` and
- * emits nothing for a URL-encoded data URI; SVG is rasterized on this path regardless.
- * Both fall through to a screenshot.
+ * Whether a bitmap data URI can be embedded as-is. SVG goes through preview generation.
  */
 export function isUsableDataUri(url: string): boolean {
   return /^data:image\/(?!svg\+xml)[\w.+-]+;base64,/.test(url)
@@ -278,21 +276,63 @@ export function isUsableDataUri(url: string): boolean {
  */
 async function fetchImage(page: Page, url: string): Promise<string | undefined> {
   if (url.startsWith('data:')) {
-    return isUsableDataUri(url)
-      ? url
-      : undefined
+    if (isUsableDataUri(url) || /^data:image\/svg\+xml;base64,/i.test(url))
+      return url
+    const svg = /^data:image\/svg\+xml(?:;charset=[^;,]+)?,(.*)$/is.exec(url)
+    if (svg) {
+      try {
+        return `data:image/svg+xml;base64,${Buffer.from(decodeURIComponent(svg[1])).toString('base64')}`
+      }
+      catch {
+        return undefined
+      }
+    }
+    return undefined
   }
   try {
     const response = await page.context().request.get(url, { timeout: 15_000 })
     if (!response.ok())
       return undefined
     const type = response.headers()['content-type']?.split(';')[0] ?? 'image/png'
-    // pptxgenjs writes a broken raster fallback for SVG from Node; let the
-    // caller screenshot the element instead.
-    if (type.includes('svg'))
+    if (!type.startsWith('image/'))
       return undefined
     const body = await response.body()
     return `data:${type};base64,${Buffer.from(body).toString('base64')}`
+  }
+  catch {
+    return undefined
+  }
+}
+
+async function preparePicture(page: Page, node: IrImage): Promise<{ data: string, preview?: string } | undefined> {
+  const data = await fetchImage(page, node.data)
+  if (!data)
+    return undefined
+  const svg = /^data:image\/svg\+xml;base64,/i.test(data)
+  if (!svg && !isUsableDataUri(data))
+    return undefined
+  if (!svg && !node.filter)
+    return { data }
+  try {
+    // Decode the original asset, not the page. SVG keeps its vector source;
+    // the PNG preview is for readers that cannot display SVG pictures.
+    const png = await page.evaluate(async ({ data, filter, size }) => {
+      const image = new Image()
+      image.src = data
+      await image.decode()
+      const canvas = document.createElement('canvas')
+      const scale = Math.min(size / Math.max(image.naturalWidth, image.naturalHeight), 4096 / Math.max(image.naturalWidth, image.naturalHeight))
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+      const context = canvas.getContext('2d')!
+      if (filter)
+        context.filter = filter
+      context.drawImage(image, 0, 0, canvas.width, canvas.height)
+      return canvas.toDataURL('image/png')
+    }, { data, filter: node.filter, size: 2 * Math.max(node.crop?.w ?? node.rect.w, node.crop?.h ?? node.rect.h) })
+    return svg && !node.filter
+      ? { data, preview: png }
+      : { data: png }
   }
   catch {
     return undefined
@@ -342,8 +382,11 @@ export async function capture(
 ): Promise<CaptureReport> {
   if (options.strict) {
     assertNativeExport(slides)
-    if (requests.length)
-      throw new Error('[slidev] Strict PPTX export does not permit screenshot requests')
+    const permitted = new Set(slides.flatMap(slide => slide.nodes.flatMap(node => node.kind === 'raster' && node.allowRaster
+      ? [node.sourceId]
+      : [])))
+    if (requests.some(request => !permitted.has(request.sourceId)))
+      throw new Error('[slidev] Strict PPTX export does not permit screenshot requests without an element opt-out')
   }
   const report: CaptureReport = {
     rastersCaptured: 0,
@@ -376,8 +419,11 @@ export async function capture(
   const fulfil = async (request: RasterRequest): Promise<void> => {
     let data: string | undefined
     try {
-      if (request.isolate && !(await isolate(page, request.isolateId ?? request.sourceId, request.hideDescendants)))
+      if (request.isolate && !(await isolate(page, request.isolateId ?? request.sourceId, request.hideDescendants))) {
         report.isolationMissed++
+        if (options.strict)
+          throw new Error('Element isolation failed')
+      }
       // A pseudo-element has no element to point at; clip the page to the box
       // the walker computed for it instead.
       data = request.clip
@@ -392,6 +438,8 @@ export async function capture(
         await restore(page)
     }
 
+    if (options.strict && !data)
+      throw new Error(`[slidev] Strict PPTX export could not capture opted-out element ${request.sourceId}. No file was written.`)
     for (const node of rasterBySource.get(request.sourceId) ?? []) {
       if (data) {
         node.data = data
@@ -410,10 +458,8 @@ export async function capture(
       await fulfil(request)
 
     for (const [sourceId, nodes] of imagesBySource) {
-      let data = await fetchImage(page, nodes[0].data)
-      if (data && !isUsableDataUri(data))
-        data = undefined
-      if (data) {
+      let picture = await preparePicture(page, nodes[0])
+      if (picture) {
         report.imagesFetched++
       }
       else {
@@ -421,24 +467,30 @@ export async function capture(
           const slide = slides.find(slide => slide.nodes.includes(nodes[0]))!
           throw new Error(`[slidev] Strict PPTX export stopped at slide ${slide.no}, click ${slide.clickIndex}, element ${sourceId}: image could not be read without a screenshot. No file was written.`)
         }
-        // Unfetchable, or an SVG: screenshot the element instead, isolated so
+        // If the source cannot be decoded, isolate the element for a screenshot so
         // the picture does not carry what the slide painted behind it.
         try {
           if (!(await isolate(page, sourceId, false)))
             report.isolationMissed++
           // Once per element, not once per node it produced across click steps.
-          data = await shoot(page, `[${ID_ATTRIBUTE}="${sourceId}"]`)
-          if (data)
+          const data = await shoot(page, `[${ID_ATTRIBUTE}="${sourceId}"]`)
+          if (data) {
+            picture = { data }
             report.imagesFetched++
+          }
         }
         finally {
           await restore(page)
         }
       }
-      if (!data)
-        continue
-      for (const node of nodes)
-        node.data = data
+      if (picture) {
+        for (const node of nodes)
+          Object.assign(node, picture)
+      }
+      else {
+        for (const node of nodes)
+          node.data = ''
+      }
     }
   })
 

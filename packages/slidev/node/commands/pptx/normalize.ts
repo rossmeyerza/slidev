@@ -13,6 +13,7 @@ import type {
   Rect,
   SlideIr,
 } from './ir'
+import { Buffer } from 'node:buffer'
 import { isVisible, parseColor, withOpacity } from './color'
 import { parseGradients, splitCssList } from './gradient'
 import { nativeSvg } from './svg'
@@ -177,8 +178,10 @@ export function rasterReasonFor(node: RawNode, style: RawStyle | undefined): Ras
     return 'background-clip-text'
   if (style.backgroundImage && style.backgroundImage !== 'none' && (!parseGradients(style, node.rect) || (node.fragments?.length ?? 0) > 1))
     return 'background-image'
-  if (style.filter && style.filter !== 'none')
+  if (style.filter && style.filter !== 'none'
+    && !(node.tag === 'IMG' && /^(?:(?:brightness|contrast|grayscale|invert|opacity|saturate|sepia|hue-rotate)\([\d.+%-]+(?:deg|rad|turn)?\)\s*)+$/.test(style.filter))) {
     return 'filter'
+  }
   if (style.backdropFilter && style.backdropFilter !== 'none')
     return 'backdrop-filter'
   if (style.mixBlendMode && style.mixBlendMode !== 'normal')
@@ -189,12 +192,14 @@ export function rasterReasonFor(node: RawNode, style: RawStyle | undefined): Ras
     return 'mask'
   if (style.boxShadow && style.boxShadow !== 'none') {
     const shadows = splitCssList(style.boxShadow)
-    const lengths = [...style.boxShadow.matchAll(/(-?[\d.]+)px/g)].map(match => Number(match[1]))
+    const lengths = [
+      ...style.boxShadow.matchAll(/(-?[\d.]+)px/g),
+    ].map(match => Number(match[1]))
     if (shadows.length > 1 || style.boxShadow.includes('inset') || (lengths[3] ?? 0) !== 0)
       return 'box-shadow'
   }
-  if (nativeScale(style) === undefined
-    || ((node.tag === '::BEFORE' || node.tag === '::AFTER') && ((style.transform && style.transform !== 'none') || (style.scale && style.scale !== 'none')))) {
+  if ((nativeScale(style) === undefined && !node.rotatedBox)
+    || (!node.measuredPseudo && (node.tag === '::BEFORE' || node.tag === '::AFTER') && ((style.transform && style.transform !== 'none') || (style.scale && style.scale !== 'none')))) {
     return 'transform'
   }
   if (style.writingMode && style.writingMode !== 'horizontal-tb')
@@ -446,16 +451,31 @@ function buildSlideIr(
         continue
       const z = Number.parseInt(style.zIndex, 10)
       const positionedHere = !!style.position && style.position !== 'static'
-      const createsContext = (positionedHere && Number.isFinite(z))
+      const parent = byId.get(ancestor.parent)
+      const parentDisplay = parent && styleOf(parent)?.display
+      const zApplies = positionedHere || /^(?:inline-)?(?:flex|grid)$/.test(parentDisplay ?? '')
+      const createsContext = (zApplies && Number.isFinite(z))
+        || style.position === 'fixed' || style.position === 'sticky'
         || (style.transform && style.transform !== 'none')
         || (style.scale && style.scale !== 'none')
         || (Number(style.opacity) < 1)
         || style.isolation === 'isolate'
         || (style.filter && style.filter !== 'none')
+        || (style.backdropFilter && style.backdropFilter !== 'none')
+        || (style.mixBlendMode && style.mixBlendMode !== 'normal')
+        || (style.clipPath && style.clipPath !== 'none')
+        || (style.maskImage && style.maskImage !== 'none')
       if (createsContext) {
         // A context paints as one unit in its parent. Its background is
         // behind its own negative-z children, not behind unrelated contexts.
-        key.push(z < 0 ? 1 : z > 0 ? 4 : positionedHere || style.transform !== 'none' ? 3 : 2, Number.isFinite(z) ? z : 0, documentOrder.get(ancestor.id)!)
+        const stackLevel = zApplies && Number.isFinite(z)
+          ? z
+          : 0
+        key.push(stackLevel < 0
+          ? 1
+          : stackLevel > 0
+            ? 4
+            : 3, stackLevel, documentOrder.get(ancestor.id)!)
         context = ancestor
         positioned = undefined
       }
@@ -465,7 +485,13 @@ function buildSlideIr(
     }
     if (context === node && kind !== 'text')
       return [...key, 0]
-    return [...key, positioned ? 3 : 2, documentOrder.get(positioned?.id ?? node.id)!]
+    if (positioned)
+      key.push(3, 0, documentOrder.get(positioned.id)!)
+    return [
+      ...key,
+      2,
+      documentOrder.get(node.id)!,
+    ]
   }
 
   function push(node: IrNode, source: RawNode): void {
@@ -550,7 +576,7 @@ function buildSlideIr(
       // anything also drawn as a shape inside this picture's box would print
       // twice. Overlap tests that directly; the CSS reason was only a proxy.
       const covered = drawnOver.some(other => overlaps(other.rect, node.rect))
-      if (covered)
+      if (covered || node.allowRaster)
         node.isolate = true
 
       requests.push({
@@ -564,7 +590,7 @@ function buildSlideIr(
       // Count only raster area with no editable text over it: a cover photo
       // covers the whole slide by definition while its title vectorizes
       // perfectly, and counting those sent every cover slide to the fallback.
-      if (texts.some(text => overlaps(text.rect, node.rect)))
+      if (node.allowRaster || texts.some(text => overlaps(text.rect, node.rect)))
         continue
       const visible = clipToSlide(node.rect, size)
       if (visible)
@@ -595,10 +621,17 @@ function buildSlideIr(
       for (const shadow of splitCssList(styleOf(node)?.boxShadow ?? '')) {
         if (shadow.includes('inset'))
           continue
-        const [x = 0, y = 0, blur = 0, spread = 0] = [...shadow.matchAll(/(-?[\d.]+)px/g)].map(match => Number(match[1]))
+        const [x = 0, y = 0, blur = 0, spread = 0] = [
+          ...shadow.matchAll(/(-?[\d.]+)px/g),
+        ].map(match => Number(match[1]))
         padding = Math.max(padding, Math.max(Math.abs(x), Math.abs(y)) + blur * 2 + Math.max(0, spread))
       }
-      captureRect = { x: node.rect.x - padding, y: node.rect.y - padding, w: node.rect.w + padding * 2, h: node.rect.h + padding * 2 }
+      captureRect = {
+        x: node.rect.x - padding,
+        y: node.rect.y - padding,
+        w: node.rect.w + padding * 2,
+        h: node.rect.h + padding * 2,
+      }
     }
     const visible = clipToSlide(captureRect, size)
     if (!visible)
@@ -625,39 +658,89 @@ function buildSlideIr(
       rect: overflows ? visible : node.rect,
       data: '',
       reason,
+      allowRaster: node.allowRaster,
       isolate,
     }, node)
     return true
   }
 
-  function emitImage(node: RawNode): void {
-    if (!node.src)
+  function emitImage(node: RawNode, data = node.src): void {
+    if (!data)
       return
-    // Clipped like every other shape, or a partly off-slide image lands outside the canvas.
-    const rect = clipToSlide(node.rect, size)
-    if (!rect)
+    const { objectFit, rect: box } = node
+    let full = box
+    if (objectFit && objectFit.fit !== 'fill' && objectFit.width && objectFit.height) {
+      const sx = box.w / objectFit.width
+      const sy = box.h / objectFit.height
+      const scale = objectFit.fit === 'cover'
+        ? Math.max(sx, sy)
+        : Math.min(sx, sy, objectFit.fit === 'scale-down'
+            ? 1
+            : Infinity)
+      const w = objectFit.width * (objectFit.fit === 'none'
+        ? 1
+        : scale)
+      const h = objectFit.height * (objectFit.fit === 'none'
+        ? 1
+        : scale)
+      const [x, y, extra] = objectFit.position.split(' ')
+      if (extra || ![x, y].every(value => /^-?[\d.]+(?:px|%)$/.test(value ?? ''))) {
+        emitRaster(node, 'background-image')
+        return
+      }
+      full = {
+        x: box.x + parseLength(x, box.w - w),
+        y: box.y + parseLength(y, box.h - h),
+        w,
+        h,
+      }
+    }
+    const window = clipToSlide(box, size)
+    const rect = window && clipToSlide({ ...full, x: full.x - window.x, y: full.y - window.y }, { w: window.w, h: window.h })
+    if (!window || !rect)
       return
-    // Show the visible part of an oversized image and crop the rest, as
-    // `overflow: hidden` does; scaling it to fit would compress it.
-    const clipped = rect.w !== node.rect.w || rect.h !== node.rect.h
+    rect.x += window.x
+    rect.y += window.y
+    const clipped = rect.w !== full.w || rect.h !== full.h
+    const style = styleOf(node)
     push({
       kind: 'image',
       sourceId: node.id,
       rect,
-      data: node.src,
+      data,
       alt: node.alt,
       link: linkFor(node),
-      ...(clipped
+      filter: data === node.src && style?.filter !== 'none'
+        ? style?.filter
+        : undefined,
+      opacity: node.opacity === undefined
+        ? undefined
+        : node.opacity / (data === node.src
+          ? 1
+          : Number(style?.opacity || 1)),
+      crop: clipped
         ? {
-            crop: {
-              x: rect.x - node.rect.x,
-              y: rect.y - node.rect.y,
-              w: node.rect.w,
-              h: node.rect.h,
-            },
+            x: Math.max(0, rect.x - full.x),
+            y: Math.max(0, rect.y - full.y),
+            w: full.w,
+            h: full.h,
           }
-        : {}),
+        : undefined,
     }, node)
+  }
+
+  function emitSvg(node: RawNode): boolean {
+    const paths = nativeSvg(node)
+    if (paths) {
+      for (const path of paths)
+        push(path, node)
+      return true
+    }
+    if (node.svgMarkup) {
+      emitImage(node, `data:image/svg+xml;base64,${Buffer.from(node.svgMarkup).toString('base64')}`)
+      return true
+    }
+    return false
   }
 
   function emitBox(node: RawNode, style: RawStyle): void {
@@ -667,7 +750,9 @@ function buildSlideIr(
       return
     boxed.add(node.id)
     const fill = withOpacity(parseColor(style.backgroundColor, unparsed), node.opacity)
-    const gradients = (node.fragments?.length ?? 0) <= 1 ? parseGradients(style, node.rect) : undefined
+    const gradients = (node.fragments?.length ?? 0) <= 1
+      ? parseGradients(style, node.rect)
+      : undefined
     if (gradients) {
       for (const gradient of gradients) {
         for (const stop of gradient.stops)
@@ -697,8 +782,23 @@ function buildSlideIr(
       if (!visible)
         continue
       // Keep the gradient's coordinate system when the slide clips its edge.
-      const rect = gradients ? source : visible
-      const box: IrBox = { kind: 'box', sourceId: node.id, rect }
+      const rotation = node.rotatedBox
+      const rect = rotation
+        ? {
+            x: source.x + (source.w - rotation.width) / 2,
+            y: source.y + (source.h - rotation.height) / 2,
+            w: rotation.width,
+            h: rotation.height,
+          }
+        : gradients ? source : visible
+      const box: IrBox = {
+        kind: 'box',
+        sourceId: node.id,
+        rect,
+        ...(rotation
+          ? { rotate: rotation.degrees }
+          : {}),
+      }
       if (isVisible(fill))
         box.fill = fill
       if (hasBorder)
@@ -712,8 +812,19 @@ function buildSlideIr(
         if (box.fill)
           push({ ...box, borders: undefined }, node)
         const ordered = [...gradients].reverse()
-        for (const [index, gradient] of ordered.entries())
-          push({ ...box, fill: undefined, gradient, shadow: box.fill || index > 0 ? undefined : box.shadow, borders: index === ordered.length - 1 ? box.borders : undefined }, node)
+        for (const [index, gradient] of ordered.entries()) {
+          push({
+            ...box,
+            fill: undefined,
+            gradient,
+            shadow: box.fill || index > 0
+              ? undefined
+              : box.shadow,
+            borders: index === ordered.length - 1
+              ? box.borders
+              : undefined,
+          }, node)
+        }
         continue
       }
       push(box, node)
@@ -721,14 +832,8 @@ function buildSlideIr(
   }
 
   function visit(node: RawNode): void {
-    if (node.svg) {
-      const paths = nativeSvg(node)
-      if (paths) {
-        for (const path of paths)
-          push(path, node)
-        return
-      }
-    }
+    if (node.tag === 'SVG' && emitSvg(node))
+      return
     // A pseudo-element paints either an image or a short string, and has no children.
     if (node.tag === '::BEFORE' || node.tag === '::AFTER') {
       const style = styleOf(node)
@@ -749,7 +854,7 @@ function buildSlideIr(
           valign: 'middle',
           lineHeight: resolveLineHeight(style),
           runs: [
-            runFrom(node.text, style, fontResolution, unparsed),
+            runFrom(node.text, style, fontResolution, unparsed, undefined, node.opacity),
           ],
         }, node)
       }
@@ -891,7 +996,9 @@ function buildSlideIr(
 
   /** Every text node under an inline subtree, in document order. */
   function collectText(node: RawNode, out: RawNode[]): void {
-    if (node.svg && nativeSvg(node)) {
+    if (node.tag === 'SVG' && emitSvg(node))
+      return
+    if (node.tag === '::BEFORE' || node.tag === '::AFTER') {
       visit(node)
       return
     }

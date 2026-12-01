@@ -32,6 +32,7 @@ export interface ExportOptions {
   height?: number
   withClicks?: boolean
   pptxStrict?: boolean
+  pptxAllowRaster?: string[]
   executablePath?: string
   withToc?: boolean
   /**
@@ -207,6 +208,7 @@ export async function exportSlides({
   height = 1080,
   withClicks = false,
   pptxStrict = false,
+  pptxAllowRaster,
   executablePath = undefined,
   withToc = false,
   perSlide = false,
@@ -215,7 +217,7 @@ export async function exportSlides({
   omitBackground = false,
 }: ExportOptions) {
   if (pptxStrict && format !== 'pptx-editable')
-    throw new Error('[slidev] `--pptx-strict` requires `--format pptx-editable`')
+    throw new Error('[slidev] Use `--format pptx-editable --pptx-strict`. `--format pptx` always uses slide screenshots.')
   const pages: number[] = parseRangeString(total, range)
 
   // Writers disagree about who creates the parent directory of `--output`, so
@@ -237,6 +239,9 @@ export async function exportSlides({
         : height * pages.length,
     },
     deviceScaleFactor: scale,
+    reducedMotion: format === 'pptx-editable'
+      ? 'reduce'
+      : undefined,
   })
   const page = await context.newPage()
   const progress = createSlidevProgress(!perSlide)
@@ -609,6 +614,7 @@ export async function exportSlides({
       pages,
       go,
       strict: pptxStrict,
+      allowRasterSelectors: pptxAllowRaster,
     }, output)
     // So the "exported to ..." line names the file that was actually written.
     output = result.output
@@ -616,7 +622,7 @@ export async function exportSlides({
     // The progress bar repaints on a timer with the cursor hidden, so anything
     // written while it runs is interleaved with it or overwritten.
     progress.stop()
-    reportEditableExport(result)
+    reportEditableExport(result, pptxStrict)
   }
 
   // Adds metadata (title, author, keywords) to PDF document, mutating it
@@ -660,6 +666,7 @@ export function getExportOptions(args: ExportArgs, options: ResolvedSlidevOption
       waitUntil: args['wait-until'],
       withClicks: args['with-clicks'],
       pptxStrict: args['pptx-strict'],
+      pptxAllowRaster: args['pptx-allow-raster'],
       executablePath: args['executable-path'],
       withToc: args['with-toc'],
       perSlide: args['per-slide'],
@@ -677,6 +684,7 @@ export function getExportOptions(args: ExportArgs, options: ResolvedSlidevOption
     dark,
     withClicks,
     pptxStrict,
+    pptxAllowRaster,
     executablePath,
     withToc,
     perSlide,
@@ -706,6 +714,7 @@ export function getExportOptions(args: ExportArgs, options: ResolvedSlidevOption
     // exact string here silently collapsed click steps for the editable one.
     withClicks: withClicks ?? !!format?.startsWith('pptx'),
     pptxStrict: pptxStrict ?? false,
+    pptxAllowRaster,
     executablePath,
     withToc: withToc || false,
     perSlide: perSlide || false,

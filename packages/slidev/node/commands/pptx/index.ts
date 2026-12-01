@@ -20,6 +20,7 @@ export interface PptxExportContext {
   pages: number[]
   /** Reject screenshots and known omitted content. Original bitmap assets are allowed. */
   strict?: boolean
+  allowRasterSelectors?: string[]
   /** Navigate and wait for the deck to settle. `exportSlides` owns this. */
   go: (no: number | string, clicks?: string) => Promise<void>
 }
@@ -55,9 +56,14 @@ export async function exportPptxEditable(
 ): Promise<EditableExportResult> {
   await ctx.go('print')
 
-  // Measurement and capture are separate passes, so anything still animating is
-  // measured at one frame and photographed at another. Pausing keeps the settled
-  // end state; `animation: none` would rewind a fade-in to opacity zero.
+  // Finish finite animations before the DOM measurement. Pause CSS loops so
+  // that the picture capture sees the same frame as the measurement.
+  await ctx.page.evaluate(() => {
+    for (const animation of document.getAnimations()) {
+      if (animation.playState === 'running' && animation.playbackRate && Number.isFinite(animation.effect?.getComputedTiming().endTime))
+        animation.finish()
+    }
+  })
   await ctx.page.addStyleTag({
     content: '*, *::before, *::after { animation-play-state: paused !important; transition: none !important; }',
   })
@@ -65,6 +71,7 @@ export async function exportPptxEditable(
   const snapshot = await ctx.page.evaluate(collectSnapshot, {
     containerSelector: '.print-slide-container',
     idAttribute: ID_ATTRIBUTE,
+    allowRasterSelectors: ctx.allowRasterSelectors,
   })
 
   // Filter before normalizing, so leftover pages cost no measurement or screenshots.
@@ -129,10 +136,12 @@ export async function exportPptxEditable(
 }
 
 /** Print what the export could not do, after the progress bar has stopped. */
-export function reportEditableExport(result: EditableExportResult): void {
+export function reportEditableExport(result: EditableExportResult, strict = false): void {
   if (Object.keys(result.rasterElements).length) {
-    console.warn(yellow(`  element pictures: ${Object.entries(result.rasterElements).map(([reason, count]) => `${reason} (${count})`).join(', ')}`))
-    console.warn(dim('  use --pptx-strict to reject screenshot fallbacks'))
+    const label = strict ? 'approved screenshot exceptions' : 'element pictures'
+    console.warn(yellow(`  ${label}: ${Object.entries(result.rasterElements).map(([reason, count]) => `${reason} (${count})`).join(', ')}`))
+    if (!strict)
+      console.warn(dim('  use --pptx-strict to reject screenshot fallbacks'))
   }
   for (const slide of result.fallbackSlides)
     console.warn(yellow(`  slide ${slide.no}, click ${slide.clickIndex}: exported as an image (${slide.reason})`))

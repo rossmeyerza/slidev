@@ -347,14 +347,22 @@ describe('paint order follows CSS, not the document', () => {
   it('keeps a transformed card background below its header and text', () => {
     const card = style({ transform: 'matrix(0.8, 0, 0, 0.8, 0, -5)', backgroundColor: 'rgb(255, 255, 255)' })
     const header = style({ backgroundColor: 'rgb(200, 60, 0)' })
-    const { slides } = run([el(0, -1, 'SECTION', 1), el(1, 0, 'HEADER', 2), text(2, 1, 'Header')], [BASE_STYLE, card, header])
+    const { slides } = run([
+      el(0, -1, 'SECTION', 1),
+      el(1, 0, 'HEADER', 2),
+      text(2, 1, 'Header'),
+    ], [BASE_STYLE, card, header])
     expect(slides[0].nodes.map(node => node.sourceId)).toEqual([0, 1, 2])
   })
 
   it('paints a negative-z gradient above its own context background', () => {
     const context = style({ isolation: 'isolate', position: 'relative', backgroundColor: 'rgb(255, 255, 255)' })
     const decoration = style({ position: 'absolute', zIndex: '-1', backgroundImage: 'linear-gradient(rgb(255, 0, 0), transparent)' })
-    const { slides } = run([el(0, -1, 'DIV', 1), el(1, 0, '::AFTER', 2), text(2, 0, 'Label')], [BASE_STYLE, context, decoration])
+    const { slides } = run([
+      el(0, -1, 'DIV', 1),
+      el(1, 0, '::AFTER', 2),
+      text(2, 0, 'Label'),
+    ], [BASE_STYLE, context, decoration])
     expect(slides[0].nodes.map(node => node.sourceId)).toEqual([0, 1, 2])
   })
 
@@ -832,7 +840,15 @@ describe('a picture with content over it is captured in isolation', () => {
 
 describe('only backdrops need their descendants hidden', () => {
   it('keeps filtered text inside its picture so the filter still applies', () => {
-    const { slides } = run([el(0, -1, 'DIV', 1), text(1, 0, 'Filtered label'), el(2, -1, 'P', 0), text(3, 2, 'Editable label')], [BASE_STYLE, style({ filter: 'grayscale(0.62)' })])
+    const { slides } = run([
+      el(0, -1, 'DIV', 1),
+      text(1, 0, 'Filtered label'),
+      el(2, -1, 'P', 0),
+      text(3, 2, 'Editable label'),
+    ], [
+      BASE_STYLE,
+      style({ filter: 'grayscale(0.62)' }),
+    ])
     const raster = slides[0].nodes.find(node => node.kind === 'raster')!
     expect(raster.hideDescendants).toBe(false)
     expect(texts(slides[0].nodes).map(node => node.runs[0].text)).toEqual(['Editable label'])
@@ -867,7 +883,13 @@ describe('only backdrops need their descendants hidden', () => {
 
 describe('a slide that cannot be rebuilt falls back to an image', () => {
   it('does not count an unpainted SVG description as lost visible text', () => {
-    const nodes = [el(0, -1, 'SVG', 0, { svg: [] }), text(1, 0, 'Accessible description', { glyphRects: [], rect: { x: 0, y: 0, w: 0, h: 0 } })]
+    const nodes = [
+      el(0, -1, 'SVG', 0, { svg: [] }),
+      text(1, 0, 'Accessible description', {
+        glyphRects: [],
+        rect: { x: 0, y: 0, w: 0, h: 0 },
+      }),
+    ]
     const { slides } = run(nodes, [BASE_STYLE])
     expect(slides[0].fallbackReason).toBeUndefined()
   })
@@ -1229,6 +1251,32 @@ describe('an image cut off by the slide edge is cropped, not squashed', () => {
     const [image] = run(nodes, [BASE_STYLE]).slides[0].nodes as any[]
     expect(image.rect).toEqual({ x: 56, y: 40, w: 434, h: 512 })
     expect(image.crop).toEqual({ x: 0, y: 0, w: 434, h: 772 })
+  })
+
+  it('crops a filtered cover photo according to object-position without a screenshot', () => {
+    const rect = { x: 10, y: 10, w: 100, h: 100 }
+    const nodes = [
+      el(0, -1, 'IMG', 0, {
+        rect,
+        src: 'photo.webp',
+        objectFit: {
+          fit: 'cover',
+          position: '25% 50%',
+          width: 400,
+          height: 200,
+        },
+      }),
+    ]
+    const result = run(nodes, [
+      style({ filter: 'grayscale(1) contrast(1.14)' }),
+    ])
+    expect(result.rasterRequests).toEqual([])
+    expect(result.slides[0].nodes[0]).toMatchObject({
+      rect,
+      kind: 'image',
+      filter: 'grayscale(1) contrast(1.14)',
+      crop: { x: 25, y: 0, w: 200, h: 100 },
+    })
   })
 
   it('leaves an image that fits uncropped', () => {

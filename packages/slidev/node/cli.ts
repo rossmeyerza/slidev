@@ -708,6 +708,11 @@ function exportOptions<T>(args: Argv<T>) {
       type: 'boolean',
       describe: 'fail editable PPTX export if content needs a screenshot or cannot be exported',
     })
+    .option('pptx-allow-raster', {
+      type: 'string',
+      array: true,
+      describe: 'CSS selectors for elements that may use screenshots in strict editable PPTX export',
+    })
     .option('executable-path', {
       type: 'string',
       describe: 'executable to override playwright bundled browser',

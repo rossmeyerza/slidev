@@ -13,6 +13,7 @@ export interface ExportArgs extends CommonArgs {
   'dark'?: boolean
   'with-clicks'?: boolean
   'pptx-strict'?: boolean
+  'pptx-allow-raster'?: string[]
   'executable-path'?: string
   'with-toc'?: boolean
   'per-slide'?: boolean
