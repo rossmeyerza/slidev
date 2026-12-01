@@ -84,7 +84,9 @@ The slides are measured in the browser and rebuilt as PowerPoint shapes, so text
 
 Supported linear and circular radial CSS gradients become native PowerPoint fills. Layered gradients retain their paint order and transparency. Uniform positive scales and translations keep HTML text and boxes editable. Nested scales also adjust font sizes, borders, and shadows. SVG rectangles, circles, ellipses, lines, polygons, and supported paths become editable geometry. Path support includes straight segments and cubic and quadratic Bézier curves.
 
-Some content still needs a picture: SVG text, arc commands, rounded SVG rectangles, paint servers, masks, stroke effects, `<canvas>`, `<iframe>`, videos, KaTeX formulas, elliptical or repeating CSS gradients, rotated or skewed HTML, nonuniform scales, `filter`, `backdrop-filter`, `mix-blend-mode`, and `clip-path`. An SVG with unsupported content is captured as a whole, so its parts do not disappear. Gradients with custom background sizing, borders, or centres outside the box also use this fallback. Complex shadows use an element picture while their child text remains editable.
+When an SVG cannot become editable shapes, the exporter can embed a self-contained SVG with a PNG preview. The preview comes from the SVG, not a screenshot. The exporter also supports `object-fit` and simple colour filters on images.
+
+Some content still needs a screenshot. Examples include `<canvas>`, KaTeX, complex HTML transforms, CSS masks, and some gradient effects. A complex shadow can use a screenshot while its child text stays editable.
 
 If a slide cannot be rebuilt safely, or ends up mostly pictures anyway, it falls back to the same image export used by `--format pptx`, for that slide alone, and the reason is printed.
 
@@ -92,7 +94,9 @@ Worth knowing before you send the file on:
 
 - A `.pptx` names fonts, it does not embed them. The export prints which font families it referenced; recipients need those installed or PowerPoint will substitute.
 - PowerPoint does not measure text exactly as a browser does, so a long paragraph may wrap onto a different number of lines.
-- Decorations a theme draws with `::before` or `::after` in normal flow are left out, and the export lists them. Code block line numbers are one of these: they come from a CSS counter, which has no text and no box that a computed style can report.
+- Simple `::before` and `::after` decorations can become shapes or text. The exporter reports CSS counters and other decorations that it cannot place.
+- The browser requests reduced motion. Use `prefers-reduced-motion` to set a stable export state for animated content.
+- Links to files on the export server become relative links. Keep the target files with the deck at the paths those links specify.
 
 Like `--format pptx`, this exports one slide per click step unless you pass `--with-clicks false`. `--per-slide` is not supported with it.
 
@@ -102,7 +106,15 @@ To prevent screenshot fallbacks, use strict export:
 $ slidev export --format pptx-editable --pptx-strict --with-clicks
 ```
 
-Strict export stops before it writes a file if an element needs a screenshot, a color cannot be read, or a CSS decoration cannot be placed. The error identifies unsupported elements by source slide, click state, and element ID. Original bitmap images are allowed. If an image cannot be read, export stops instead of taking a screenshot. This check does not guarantee identical text layout in PowerPoint.
+Strict export stops before it writes a file if content needs an unapproved screenshot, a colour cannot be read, or a CSS decoration cannot be placed. Original image assets and SVG previews are allowed. The check does not guarantee identical text layout in PowerPoint.
+
+To permit screenshots for specific unsupported elements, add `data-slidev-pptx-raster` to those elements. To permit screenshots without a change to the deck, pass CSS selectors:
+
+```bash
+$ slidev export --format pptx-editable --pptx-strict --pptx-allow-raster '.animated-logo'
+```
+
+The exception does not permit whole-slide screenshots or unreadable image assets.
 
 ### PNGs and Markdown
 

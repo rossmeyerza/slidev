@@ -75,7 +75,8 @@ Options:
 - `--range` (`string`): page ranges to export (example: `'1,4-5,6'`).
 - `--dark` (`boolean`, default: `false`): export as dark theme.
 - `--with-clicks`, `-c` (`boolean`, default: `true` for PPTX formats, `false` otherwise): export pages for every click animation (see https://sli.dev/guide/animations.html#click-animation).
-- `--pptx-strict` (`boolean`, default: `false`): stop editable PPTX export if content needs a screenshot or cannot be exported. Requires `--format pptx-editable`.
+- `--pptx-strict` (`boolean`, default: `false`): stop editable PPTX export if content needs an unapproved screenshot or cannot be exported. Requires `--format pptx-editable`.
+- `--pptx-allow-raster` (`string[]`): allow screenshots for elements that match these CSS selectors in a strict editable PPTX export.
 - `--theme`, `-t` (`string`): override theme.
 - `--omit-background` (`boolean`, default: `false`): remove the default browser background
 
